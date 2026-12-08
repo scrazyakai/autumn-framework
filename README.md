@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/logo.jpg" alt="Autumn Framework Logo" width="180" />
+  <img src="assets/logo.png" alt="Autumn Framework Logo" width="140" />
   <h1>Autumn Framework</h1>
   <p><strong>基于 Java 21 构建的轻量级、模块化全栈应用开发框架</strong></p>
   <p>
@@ -33,7 +33,7 @@
 ```
 autumn-framework/
 ├── assets/
-│   └── logo.jpg              # Autumn Framework Logo
+│   └── logo.png              # Autumn Framework Logo
 ├── framework/
 │   ├── autumn-parent/        # 父 POM 与多模块聚合入口
 │   ├── autumn-context/       # IoC 容器与上下文管理
