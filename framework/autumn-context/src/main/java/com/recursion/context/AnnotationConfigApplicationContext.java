@@ -24,6 +24,7 @@ public class AnnotationConfigApplicationContext {
     protected final Logger logger = LoggerFactory.getLogger(getClass());
     protected final PropertyResolver propertyResolver;
     protected final Map<String,BeanDefinition> beans;
+    private List<BeanPostProcessor> beanPostProcessors = new ArrayList<>();
     // 追踪当前正在创建的 Bean 名称，用于检测强依赖循环依赖
     private Set<String> creatingBeanNames;
 
@@ -36,20 +37,56 @@ public class AnnotationConfigApplicationContext {
         this.creatingBeanNames = new HashSet<>();
 
         // 先创建强依赖注入的Bean，再创建普通Bean:
+
+        // 1. 先创建 @Configuration 类型的工厂 Bean:
+        this.beans.values().stream()
+                .filter(this::isConfigurationDefinition)
+                .sorted()
+                .forEach(this::getBeanInstance);
+
+        // 2. 再创建 BeanPostProcessor 类型的 Bean，收集完后统一加入列表:
+        List<BeanPostProcessor> processors = this.beans.values().stream()
+                .filter(this::isBeanPostProcessorDefinition)
+                .sorted()
+                .map(def -> (BeanPostProcessor) getBeanInstance(def))
+                .collect(Collectors.toList());
+        this.beanPostProcessors.addAll(processors);
+        // 3. 处理器全部就绪后，再创建其余强依赖 Bean 和普通 Bean:
         createStrongDependencyBeans();
         createNormalBeans();
-        //注入Bean
-        this.beans.values().forEach(def->{
-            injectBean(def);
-        });
-        this.beans.values().forEach(def->{
-            initBean(def);
-        });
+        // 4. 注入依赖 & 初始化:
+        this.beans.values().forEach(this::injectBean);
+        this.beans.values().forEach(this::initBean);
 
+    }
+    private boolean isConfigurationDefinition(BeanDefinition def) {
+        return ClassUtils.findAnnotation(def.getBeanClass(), Configuration.class) != null;
+    }
+
+
+    /**
+     * 判断bean是否是beanpost处理器
+     * @param def
+     * @return
+     */
+    private boolean isBeanPostProcessorDefinition(BeanDefinition def){
+        return BeanPostProcessor.class.isAssignableFrom(def.getBeanClass());
     }
 
     private void initBean(BeanDefinition def) {
-        callMethod(def.getInstance(), def.getInitMethod(), def.getInitMethodName());
+        Object proxiedInstance = getProxiedInstance(def);
+        callMethod(proxiedInstance, def.getInitMethod(), def.getInitMethodName());
+        for(BeanPostProcessor processor : beanPostProcessors){
+            Object processed = processor.postProcessAfterInitialization(def.getInstance(), def.getName());
+            if (processed==null) {
+                throw new BeanCreationException(String.format(
+                        "PostBeanProcessor returns null when process bean '%s' by %s", def.getName(), processor));
+            }
+            if(def.getInstance() != processed){
+                def.setInstance(processed);
+            }
+
+        }
     }
 
     private void callMethod(Object beanInstance, Method method, String namedMethod) {
@@ -74,11 +111,26 @@ public class AnnotationConfigApplicationContext {
     }
 
     private void injectBean(BeanDefinition def) {
+        Object beanInstance = getProxiedInstance(def);
         try {
-            injectProperties(def, def.getBeanClass(), def.getInstance());
+            injectProperties(def, def.getBeanClass(), beanInstance);
         } catch (ReflectiveOperationException e) {
             throw new BeanCreationException(e);
         }
+    }
+
+    private Object getProxiedInstance(BeanDefinition def) {
+        Object beanInstance = def.getInstance();
+        // 拷贝一份再倒序，剥离多层代理，找回最底层的原始 Bean:
+        List<BeanPostProcessor> reversedBeanPostProcessors = new ArrayList<>(this.beanPostProcessors);
+        Collections.reverse(reversedBeanPostProcessors);
+        for (BeanPostProcessor beanPostProcessor : reversedBeanPostProcessors) {
+            Object restoredInstance = beanPostProcessor.postProcessOnSetProperty(beanInstance, def.getName());
+            if (restoredInstance != beanInstance) {
+                beanInstance = restoredInstance;
+            }
+        }
+        return beanInstance;
     }
 
     private void injectProperties(BeanDefinition def, Class<?> clazz, Object bean) throws ReflectiveOperationException {
@@ -277,6 +329,18 @@ public class AnnotationConfigApplicationContext {
         try {
             Object instance =  def.getFactoryMethod() == null ? createInstanceByConstructor(def) : createInstanceByFactoryMethod(def);
             def.setInstance(instance);
+            for(BeanPostProcessor processor : this.beanPostProcessors){
+                Object processed = processor.postProcessBeforeInitialization(def.getInstance(), def.getName());
+                if(processed == null){
+                    throw new BeanCreationException(String.format(
+                            "PostBeanProcessor returns null when process bean '%s' by %s", def.getName(), processor));
+                }
+                if(def.getInstance() != processed){
+                    logger.atDebug().log("Bean '{}' was replaced by post processor {}.", def.getName(), processor.getClass().getName());
+                    def.setInstance(processed);
+                }
+
+            }
         } finally {
             /**
              - 避免菱形依赖
