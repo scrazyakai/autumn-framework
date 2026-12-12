@@ -12,4 +12,11 @@
 
     <artifactId>autumn-context</artifactId>
 
+    <dependencies>
+        <dependency>
+            <groupId>org.yaml</groupId>
+            <artifactId>snakeyaml</artifactId>
+        </dependency>
+    </dependencies>
+
 </project>
