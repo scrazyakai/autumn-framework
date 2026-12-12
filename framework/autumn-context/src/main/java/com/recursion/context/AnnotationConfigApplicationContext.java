@@ -5,6 +5,7 @@ import com.recursion.exception.BeanCreationException;
 import com.recursion.exception.BeanDefinitionException;
 import com.recursion.exception.BeanNotOfRequiredTypeException;
 import com.recursion.exception.NoUniqueBeanDefinitionException;
+import com.recursion.exception.UnsatisfiedDependencyException;
 import com.recursion.io.PropertyResolver;
 import com.recursion.io.ResourceResolver;
 import com.recursion.utils.ClassUtils;
@@ -14,9 +15,8 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.*;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -24,6 +24,8 @@ public class AnnotationConfigApplicationContext {
     protected final Logger logger = LoggerFactory.getLogger(getClass());
     protected final PropertyResolver propertyResolver;
     protected final Map<String,BeanDefinition> beans;
+    // 追踪当前正在创建的 Bean 名称，用于检测强依赖循环依赖
+    private Set<String> creatingBeanNames;
 
     public AnnotationConfigApplicationContext(PropertyResolver propertyResolver, Class<?> configClass) {
         this.propertyResolver = propertyResolver;
@@ -31,6 +33,332 @@ public class AnnotationConfigApplicationContext {
         Set<String> beanClassNames = scanForClassNames(configClass);
 
         this.beans = createBeanDefinitions(beanClassNames);
+        this.creatingBeanNames = new HashSet<>();
+
+        // 先创建强依赖注入的Bean，再创建普通Bean:
+        createStrongDependencyBeans();
+        createNormalBeans();
+        //注入Bean
+        this.beans.values().forEach(def->{
+            injectBean(def);
+        });
+        this.beans.values().forEach(def->{
+            initBean(def);
+        });
+
+    }
+
+    private void initBean(BeanDefinition def) {
+        callMethod(def.getInstance(), def.getInitMethod(), def.getInitMethodName());
+    }
+
+    private void callMethod(Object beanInstance, Method method, String namedMethod) {
+        // 1. 优先调用 @PostConstruct / @PreDestroy 扫描到的 Method 对象:
+        if (method != null) {
+            try {
+                method.invoke(beanInstance);
+            } catch (ReflectiveOperationException e) {
+                throw new BeanCreationException(e);
+            }
+        }
+        // 2. 否则按 @Bean(initMethod="xxx") 指定的字符串方法名查找并调用:
+        else if (namedMethod != null) {
+            Method named = ClassUtils.getNamedMethod(beanInstance.getClass(), namedMethod);
+            named.setAccessible(true);
+            try {
+                named.invoke(beanInstance);
+            } catch (ReflectiveOperationException e) {
+                throw new BeanCreationException(e);
+            }
+        }
+    }
+
+    private void injectBean(BeanDefinition def) {
+        try {
+            injectProperties(def, def.getBeanClass(), def.getInstance());
+        } catch (ReflectiveOperationException e) {
+            throw new BeanCreationException(e);
+        }
+    }
+
+    private void injectProperties(BeanDefinition def, Class<?> clazz, Object bean) throws ReflectiveOperationException {
+        // 1. 在当前类查找 Field 和 Method 并尝试注入:
+        for (Field f : clazz.getDeclaredFields()) {
+            tryInjectProperties(def, clazz, bean, f);
+        }
+        for (Method m : clazz.getDeclaredMethods()) {
+            tryInjectProperties(def, clazz, bean, m);
+        }
+        // 2. 递归向父类查找 Field 和 Method 并注入:
+        Class<?> superClazz = clazz.getSuperclass();
+        if (superClazz != null && superClazz != Object.class) {
+            injectProperties(def, superClazz, bean);
+        }
+    }
+
+    private void tryInjectProperties(BeanDefinition def, Class<?> clazz, Object bean, AccessibleObject acc) throws IllegalAccessException, InvocationTargetException {
+        Value value = acc.getAnnotation(Value.class);
+        Autowired autowired = acc.getAnnotation(Autowired.class);
+        if (value == null && autowired == null) {
+            return;
+        }
+
+        Field field = null;
+        Method method = null;
+        if (acc instanceof Field f) {
+            checkFieldOrMethod(f);
+            f.setAccessible(true);
+            field = f;
+        }
+        if (acc instanceof Method m) {
+            checkFieldOrMethod(m);
+            if (m.getParameterCount() != 1) {
+                throw new BeanDefinitionException(
+                        String.format("Cannot inject a non-setter method %s for bean '%s': %s",
+                                m.getName(), def.getName(), def.getBeanClass().getName()));
+            }
+            m.setAccessible(true);
+            method = m;
+        }
+
+        String accessibleName = field != null ? field.getName() : method.getName();
+        Class<?> accessibleType = field != null ? field.getType() : method.getParameterTypes()[0];
+
+        if (value != null && autowired != null) {
+            throw new BeanCreationException(
+                    String.format("Cannot specify both @Autowired and @Value when inject %s.%s for bean '%s': %s",
+                            clazz.getSimpleName(), accessibleName, def.getName(), def.getBeanClass().getName()));
+        }
+
+        // @Value 注入:
+        if (value != null) {
+            Object propValue = this.propertyResolver.getRequiredProperty(value.value(), accessibleType);
+            if (field != null) {
+                logger.atDebug().log("Field injection: {}.{} = {}", def.getBeanClass().getName(), accessibleName, propValue);
+                field.set(bean, propValue);
+            }
+            if (method != null) {
+                logger.atDebug().log("Method injection: {}.{} ({})", def.getBeanClass().getName(), accessibleName, propValue);
+                method.invoke(bean, propValue);
+            }
+        }
+
+        // @Autowired 注入:
+        if (autowired != null) {
+            String name = autowired.name();
+            boolean required = autowired.value();
+            Object depends = name.isEmpty() ? findBean(accessibleType) : findBean(name, accessibleType);
+            if (required && depends == null) {
+                throw new UnsatisfiedDependencyException(
+                        String.format("Dependency bean not found when inject %s.%s for bean '%s': %s",
+                                clazz.getSimpleName(), accessibleName, def.getName(), def.getBeanClass().getName()));
+            }
+            if (depends != null) {
+                if (field != null) {
+                    logger.atDebug().log("Field injection: {}.{} = {}", def.getBeanClass().getName(), accessibleName, depends);
+                    field.set(bean, depends);
+                }
+                if (method != null) {
+                    logger.atDebug().log("Method injection: {}.{} ({})", def.getBeanClass().getName(), accessibleName, depends);
+                    method.invoke(bean, depends);
+                }
+            }
+        }
+
+
+    }
+    @SuppressWarnings("unchecked")
+    protected <T> T findBean(Class<T> requiredType) {
+        BeanDefinition def = findBeanDefinition(requiredType);
+        if (def == null) {
+            return null;
+        }
+        return (T) def.getRequiredInstance();
+    }
+
+    @SuppressWarnings("unchecked")
+    protected <T> T findBean(String name, Class<T> requiredType) {
+        BeanDefinition def = findBeanDefinition(name, requiredType);
+        if (def == null) {
+            return null;
+        }
+        return (T) def.getRequiredInstance();
+    }
+    void checkFieldOrMethod(Member m) {
+        int mod = m.getModifiers();
+        if (Modifier.isStatic(mod)) {
+            throw new BeanDefinitionException("Cannot inject static field or method: " + m);
+        }
+        if (Modifier.isFinal(mod)) {
+            if (m instanceof Field field) {
+                throw new BeanDefinitionException("Cannot inject final field: " + field);
+            }
+            if (m instanceof Method method) {
+                logger.warn("Inject final method should be careful because it is not called on target bean when bean is proxied and may cause NullPointerException.");
+            }
+        }
+    }
+
+
+    /**
+     - 创建强依赖注入的Bean，即通过构造器参数或@Bean工厂方法参数注入依赖的Bean，依赖的Bean按需创建。
+     */
+    void createStrongDependencyBeans() {
+        for (BeanDefinition def : sortedBeanDefinitions()) {
+            if (isStrongDependencyBean(def)) {
+                createBeanIfNecessary(def);
+            }
+        }
+    }
+
+    /**
+     - 创建普通Bean，即可以直接通过无参构造器创建的Bean。
+     */
+    void createNormalBeans() {
+        for (BeanDefinition def : sortedBeanDefinitions()) {
+            if (!isStrongDependencyBean(def)) {
+                createBeanIfNecessary(def);
+            }
+        }
+    }
+
+    private List<BeanDefinition> sortedBeanDefinitions() {
+        List<BeanDefinition> defs = new ArrayList<>(this.beans.values());
+        defs.sort(BeanDefinition::compareTo);
+        return defs;
+    }
+
+    /**
+     - 强依赖Bean：由@Bean工厂方法创建，或构造器带有参数。
+     */
+    boolean isStrongDependencyBean(BeanDefinition def) {
+        if (def.getFactoryMethod() != null) {
+            return true;
+        }
+        Constructor<?> constructor = def.getConstructor();
+        return constructor != null && constructor.getParameterCount() > 0;
+    }
+
+    void createBeanIfNecessary(BeanDefinition def) {
+        if (def.getInstance() == null) {
+            createBean(def);
+        }
+    }
+
+    /**
+     - 获取Bean实例，未创建则立即创建；若该Bean正处于创建过程中，说明存在强依赖循环依赖。
+     */
+    Object getBeanInstance(BeanDefinition def) {
+        /**
+         - 命中单例缓存
+         */
+        if (def.getInstance() != null) {
+            return def.getInstance();
+        }
+        /**
+         - 强依赖循环依赖熔断
+         */
+        if(creatingBeanNames.contains(def.getName())){
+            throw new BeanCreationException(String.format("Circular dependency detected when create bean '%s'.", def.getName()));
+        }
+        /**
+         - 没创建就去递归创建
+         */
+        createBean(def);
+        return def.getRequiredInstance();
+    }
+
+    void createBean(BeanDefinition def) {
+        logger.atDebug().log("create bean: {}", def.getName());
+        /**
+         - 标记当前正在创建的Bean，用于检测强依赖循环依赖
+         */
+        creatingBeanNames.add(def.getName());
+        try {
+            Object instance =  def.getFactoryMethod() == null ? createInstanceByConstructor(def) : createInstanceByFactoryMethod(def);
+            def.setInstance(instance);
+        } finally {
+            /**
+             - 避免菱形依赖
+             */
+            this.creatingBeanNames.remove(def.getName());
+        }
+
+    }
+
+    Object createInstanceByConstructor(BeanDefinition def) {
+        Constructor<?> constructor = def.getConstructor();
+        Object[] args = getDependencies(def, constructor.getParameterTypes(), constructor.getParameterAnnotations());
+        try {
+            return constructor.newInstance(args);
+        } catch (InvocationTargetException e) {
+            throw new BeanCreationException(String.format("Exception when create bean '%s'.", def.getName()), e.getCause());
+        } catch (ReflectiveOperationException e) {
+            throw new BeanCreationException(String.format("Exception when create bean '%s'.", def.getName()), e);
+        }
+    }
+
+    Object createInstanceByFactoryMethod(BeanDefinition def) {
+        Method factoryMethod = def.getFactoryMethod();
+        BeanDefinition factoryDef = findBeanDefinition(def.getFactoryName());
+        if (factoryDef == null) {
+            throw new UnsatisfiedDependencyException(
+                    String.format("Factory bean '%s' not found when create bean '%s'.", def.getFactoryName(), def.getName()));
+        }
+        Object factoryInstance = getBeanInstance(factoryDef);
+        Object[] args = getDependencies(def, factoryMethod.getParameterTypes(), factoryMethod.getParameterAnnotations());
+        try {
+            return factoryMethod.invoke(factoryInstance, args);
+        } catch (InvocationTargetException e) {
+            throw new BeanCreationException(String.format("Exception when create bean '%s'.", def.getName()), e.getCause());
+        } catch (ReflectiveOperationException e) {
+            throw new BeanCreationException(String.format("Exception when create bean '%s'.", def.getName()), e);
+        }
+    }
+
+    Object[] getDependencies(BeanDefinition def, Class<?>[] paramTypes, Annotation[][] paramAnnos) {
+        Object[] args = new Object[paramTypes.length];
+        for (int i = 0; i < paramTypes.length; i++) {
+            args[i] = getDependency(def, paramTypes[i], paramAnnos[i]);
+        }
+        return args;
+    }
+
+    /**
+     - 解析一个注入参数：@Value注入配置值；@Autowired可按name注入；否则按类型查找。找不到时，非必需注入返回null，否则抛出异常。
+     */
+    @Nullable
+    Object getDependency(BeanDefinition def, Class<?> paramType, Annotation[] annos) {
+        // Value入参走Property
+        Value value = ClassUtils.getAnnotation(annos, Value.class);
+        Autowired autowired = ClassUtils.getAnnotation(annos, Autowired.class);
+        if (value != null && autowired != null) {
+            throw new BeanCreationException(
+                    String.format("Bean '%s' has both @Value and @Autowired annotation.", def.getName()));
+        }
+        if (value == null && autowired == null) {
+            throw new BeanCreationException(
+                    String.format("Must specify @Autowired or @Value when create bean '%s': %s.",
+                            def.getName(), def.getBeanClass().getName()));
+        }
+        if (value != null) {
+            return this.propertyResolver.getRequiredProperty(value.value(), paramType);
+        }
+        // 走到这里 autowired 必然非空，直接调用即可
+        boolean required = autowired.value();
+        BeanDefinition definition = autowired.name().isEmpty()
+                ? findBeanDefinition(paramType)
+                : findBeanDefinition(autowired.name(), paramType);
+        //必须依赖活基本类型缺失直接Fast-Fail
+        if (definition == null) {
+            if(required || paramType.isPrimitive()){
+                throw new UnsatisfiedDependencyException(String.format("Required dependency '%s' not found when create bean '%s'.",
+                        paramType.getName(), def.getName()));
+            }
+            return null;
+        }
+        //递归会第一个方法
+        return getBeanInstance(definition);
     }
 
     protected Set<String> scanForClassNames(Class<?> configClass) {
@@ -183,7 +511,7 @@ public class AnnotationConfigApplicationContext {
         return constructors[0];
     }
     /**
-- 根据Name查找BeanDefinition，如果Name不存在，返回null
+     - 根据Name查找BeanDefinition，如果Name不存在，返回null
      */
     @Nullable
     public BeanDefinition findBeanDefinition(String name) {
@@ -191,7 +519,7 @@ public class AnnotationConfigApplicationContext {
     }
 
     /**
-- 根据Name和Type查找BeanDefinition，如果Name不存在，返回null，如果Name存在，但Type不匹配，抛出异常。
+     - 根据Name和Type查找BeanDefinition，如果Name不存在，返回null，如果Name存在，但Type不匹配，抛出异常。
      */
     @Nullable
     public BeanDefinition findBeanDefinition(String name, Class<?> requiredType) {
@@ -207,7 +535,7 @@ public class AnnotationConfigApplicationContext {
     }
 
     /**
-- 根据Type查找若干个BeanDefinition，返回0个或多个。
+     - 根据Type查找若干个BeanDefinition，返回0个或多个。
      */
     public List<BeanDefinition> findBeanDefinitions(Class<?> type) {
         return this.beans.values().stream()
@@ -218,7 +546,7 @@ public class AnnotationConfigApplicationContext {
     }
 
     /**
-- 根据Type查找某个BeanDefinition，如果不存在返回null，如果存在多个返回@Primary标注的一个，如果有多个@Primary标注，或没有@Primary标注但找到多个，均抛出NoUniqueBeanDefinitionException
+     - 根据Type查找某个BeanDefinition，如果不存在返回null，如果存在多个返回@Primary标注的一个，如果有多个@Primary标注，或没有@Primary标注但找到多个，均抛出NoUniqueBeanDefinitionException
      */
     @Nullable
     public BeanDefinition findBeanDefinition(Class<?> type) {
