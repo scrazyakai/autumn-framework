@@ -37,6 +37,9 @@ public class AnnotationConfigApplicationContext implements ConfigurableApplicati
         this.beans = createBeanDefinitions(beanClassNames);
         this.creatingBeanNames = new HashSet<>();
 
+        // 在创建 Bean 之前注册当前容器，确保 BeanPostProcessor 等组件在创建阶段可通过 ApplicationContextUtils 获取容器:
+        ApplicationContextUtils.setApplicationContext(this);
+
         // 1. 先创建 @Configuration 类型的工厂 Bean:
         this.beans.values().stream()
                 .filter(this::isConfigurationDefinition)
@@ -58,9 +61,6 @@ public class AnnotationConfigApplicationContext implements ConfigurableApplicati
         // 4. 注入依赖 & 初始化:
         this.beans.values().forEach(this::injectBean);
         this.beans.values().forEach(this::initBean);
-
-        // 【新增】将当前容器注册到全局工具类（确保先建好 ApplicationUtils）
-        ApplicationContextUtils.setApplicationContext(this);
     }
 
     private boolean isConfigurationDefinition(BeanDefinition def) {

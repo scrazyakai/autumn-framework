@@ -1,4 +1,4 @@
-package com.recursion;
+package com.recursion.aop;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.scaffold.subclass.ConstructorStrategy;

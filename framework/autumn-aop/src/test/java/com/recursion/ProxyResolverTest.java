@@ -1,5 +1,6 @@
 package com.recursion;
 
+import com.recursion.aop.ProxyResolver;
 import org.junit.jupiter.api.Test;
 
 import java.lang.annotation.ElementType;
