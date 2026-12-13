@@ -9,6 +9,13 @@
         <version>1.0-SNAPSHOT</version>
         <relativePath>../autumn-parent/pom.xml</relativePath>
     </parent>
+    <dependencies>
+        <dependency>
+            <groupId>net.bytebuddy</groupId>
+            <artifactId>byte-buddy</artifactId>
+            <version>1.14.2</version>
+        </dependency>
+    </dependencies>
 
     <artifactId>autumn-aop</artifactId>
 
